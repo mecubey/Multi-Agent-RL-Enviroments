@@ -1,0 +1,8 @@
+.vscode/
+bin/
+include/
+lib/
+*/__pycache__
+pyvenv.cfg
+lib64
+*.pt
