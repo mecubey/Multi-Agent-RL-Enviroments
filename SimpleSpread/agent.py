@@ -3,19 +3,19 @@ import os
 from network import Network
 from torch import nn
 
-class Agent():
-    def __init__(self, obs_dim, action_dim, learning_rate, discount, epsilon = 0.2):
-        self.actor = Network(obs_dim, action_dim)
-        self.critic = Network(obs_dim, 1)
+class PPOAgent():
+    def __init__(self, obs_dim, action_dim, learning_rate = 3e-4, discount = 0.99, epsilon = 0.2, num_agents = 4, entropy_coeff = 0.01, device="cpu"):
+        self.actor = Network(obs_dim+num_agents, action_dim).to(device)
+        self.critic = Network(obs_dim*num_agents, 1).to(device)
         self.learning_rate = learning_rate
         self.critic_loss_fn = nn.MSELoss()
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=self.learning_rate)
         self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=self.learning_rate)
         self.discount = discount
         self.epsilon = epsilon
-
-    def compute_rtgs(self, trajectories):
-        states, actions, action_log_probs, rewards, dones = trajectories
+        self.entropy_coeff = entropy_coeff
+        
+    def compute_rtgs(self, rewards, dones):
         rtgs = torch.zeros_like(rewards)
 
         rtg = 0.0
@@ -25,22 +25,15 @@ class Agent():
             rtg = rewards[t] + self.discount * rtg
             rtgs[t] = rtg
 
-        rtgs = (rtgs - rtgs.mean()) / (rtgs.std() + 1e-8)
-
         return rtgs        
 
-    def compute_advantages(self, trajectories, rtgs):
-        states, actions, action_log_probs, rewards, dones = trajectories
-
-        A = rtgs - self.critic(states).squeeze().detach()
+    def compute_advantages(self, rtgs, values):
+        A = rtgs - values
         return (A - A.mean()) / (A.std() + 1e-8)
     
-    def compute_loss(self, trajectories, advantages, rtgs):
-        states, actions, action_log_probs, rewards, dones = trajectories
-        
-        # critic
-        values = self.critic(states).squeeze()
-        critic_loss = self.critic_loss_fn(rtgs, values)
+    def compute_loss(self, all_values, states, actions, action_log_probs, advantages, rtgs):
+        # critic (centralized)
+        critic_loss = self.critic_loss_fn(rtgs, all_values)
         
         # actor
         dist = torch.distributions.Categorical(logits=self.actor(states))
@@ -48,7 +41,8 @@ class Agent():
         prob_ratios = torch.exp(new_log_probs-action_log_probs)
         surr_1 = prob_ratios * advantages
         surr_2 = torch.clamp(prob_ratios, 1-self.epsilon, 1+self.epsilon) * advantages
-        actor_loss = -torch.mean(torch.min(surr_1, surr_2))
+        entropy = dist.entropy().mean()
+        actor_loss = -torch.mean(torch.min(surr_1, surr_2)) - self.entropy_coeff * entropy
         
         return critic_loss, actor_loss
     
@@ -63,8 +57,20 @@ class Agent():
         actor_loss.backward()
         self.actor_optimizer.step()
 
-    def get_save_location(self):
-        return os.path.join("SimpleSpread", "SimpleSpreadAgent.pt")
+    def act(self, obs, all_obs):
+        with torch.no_grad():
+            logits = self.actor(obs)
+            dists = torch.distributions.Categorical(logits=logits)
+            actions = dists.sample()
+            log_probs = dists.log_prob(actions)
+            values = self.critic(all_obs).squeeze(-1)
+        return actions, log_probs, values
 
-    def save(self):
-        torch.save(self.actor.state_dict(), self.get_save_location())
+    def load_actor(self, name):
+        self.actor.load_state_dict(torch.load(os.path.join("SimpleSpread", name+".pt")))
+
+    def set_actor_eval(self):
+        self.actor.eval()
+
+    def save(self, name):
+        torch.save(self.actor.state_dict(), os.path.join("SimpleSpread", name+".pt"))
